@@ -197,7 +197,13 @@ class GeneralKVClientAdapter(StorageStrategy):
 
     PUT_KEYS_LIMIT: int = 10_000
     GET_CLEAR_KEYS_LIMIT: int = 10_000
-    DS_MAX_WORKERS: int = 16
+    # Serial packing. batch_encode_into only parallelises pack_into, which is a ~35us
+    # memcpy per object; dispatching one task per object through a ThreadPoolExecutor
+    # costs far more than it saves under the GIL. Measured on a 512-sample 2-field put
+    # (1024 objects): 232ms with 16 workers vs 40ms of actual work, i.e. ~192ms of pure
+    # dispatch overhead, 60% of the whole put. Holds for shared-memory and heap buffers
+    # alike, and pool reuse does not help -- the cost is per-task, not pool construction.
+    DS_MAX_WORKERS: int = 1
 
     def __init__(self, config: dict):
         port = config.get("worker_port")
