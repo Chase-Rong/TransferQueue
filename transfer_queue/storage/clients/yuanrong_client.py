@@ -198,6 +198,9 @@ class GeneralKVClientAdapter(StorageStrategy):
     PUT_KEYS_LIMIT: int = 10_000
     GET_CLEAR_KEYS_LIMIT: int = 10_000
     DS_MAX_WORKERS: int = 16
+    # Deadline handed to expire() by clear: soon, but batched by the backend rather
+    # than paid for synchronously.
+    CLEAR_EXPIRE_SECOND: int = 1
 
     def __init__(self, config: dict):
         port = config.get("worker_port")
@@ -213,6 +216,10 @@ class GeneralKVClientAdapter(StorageStrategy):
                 "Please ensure yuanrong datasystem is running."
             )
         logger.info(f"Using auto-detected host: {host}")
+
+        # Written onto every key and refreshed by each write, so a reused key never
+        # inherits an older deadline. 0 keeps the synchronous-delete behaviour.
+        self._ttl_second = int(config.get("data_ttl_second", 0) or 0)
 
         self._ds_client = datasystem.KVClient(host, port)
         self._ds_client.init()
@@ -256,10 +263,18 @@ class GeneralKVClientAdapter(StorageStrategy):
         return isinstance(strategy_tag, str) and strategy_tag == self.strategy_tag()
 
     def clear(self, keys: list[str]) -> None:
-        """Delete keys in batches."""
+        """Release keys in batches, expiring them if a TTL is configured.
+
+        delete costs ~27us/key and does not parallelise, which makes it the bulk of
+        a clear; expire is ~3x cheaper. Either way the caller cannot reach the keys
+        afterwards, because the controller drops the metadata that names them.
+        """
         for i in range(0, len(keys), self.GET_CLEAR_KEYS_LIMIT):
             batch_keys = keys[i : i + self.GET_CLEAR_KEYS_LIMIT]
-            self._ds_client.delete(batch_keys)
+            if self._ttl_second:
+                self._ds_client.expire(batch_keys, self.CLEAR_EXPIRE_SECOND)
+            else:
+                self._ds_client.delete(batch_keys)
 
     def mset_zero_copy(self, keys: list[str], objs: list[Any]):
         """Store multiple objects in zero-copy mode using parallel serialization and buffer packing.
@@ -273,7 +288,11 @@ class GeneralKVClientAdapter(StorageStrategy):
         def alloc(sizes):
             # DataSystem buffers must be converted via MutableData() to obtain
             # a memoryview-compatible data structure for zero-copy packing.
-            mcreate_bufs = self._ds_client.mcreate(keys, sizes)
+            # Passing the TTL here is what makes clear's expire() safe: a cleared
+            # global_index goes back into the reusable pool, so a later put rebuilds
+            # the same key, and only an explicit TTL resets the deadline (0 leaves an
+            # earlier one in place, which would delete the data we just wrote).
+            mcreate_bufs = self._ds_client.mcreate(keys, sizes, ttl_second=self._ttl_second)
             buffers.extend(mcreate_bufs)
             return [buf.MutableData() for buf in mcreate_bufs]
 
@@ -485,6 +504,20 @@ class YuanrongStorageClient(StorageKVClient):
             A dictionary mapping each active strategy to a list of indexes in `items`
             that it should handle. Every index appears exactly once.
         """
+        # Backend-meta tags are hashable and, for a batch written by one backend,
+        # all identical - so one selector call can decide the whole batch. Skipping
+        # the per-item loop takes a 1024-sample x 20-field clear from ~20k selector
+        # calls down to one. Mixed or unmatched tags fall through to the loop below.
+        if item_label == self.ROUTE_ITEM_AS_BACKEND_META:
+            distinct = set(items)
+            if len(distinct) == 1:
+                tag = distinct.pop()
+                owner = next((s for s in self._strategies if selector(s, tag)), None)
+                if owner is not None:
+                    routed = {s: [] for s in self._strategies}
+                    routed[owner] = list(range(len(items)))
+                    return routed
+
         unmatched_count = 0
         warning_count = 0
         routed_indexes: dict[StorageStrategy, list[int]] = {s: [] for s in self._strategies}
